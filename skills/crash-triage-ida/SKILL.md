@@ -11,10 +11,11 @@ Workflow for extracting crash diagnostics from **CrashSight** or **Bugly** web p
 
 1. **Parallelize startup**: On the first turn, delegate web inspection to the `browser` subagent (`Model: "flash"`) **in parallel** with checking/opening the local `.i64` via `idalib` (Section 3) so `.i64` loading overlaps with page extraction.
 2. **Fast DOM extraction**: Instruct the `browser` subagent to read expanded stacks, registers, and trace logs directly from page DOM text (e.g. via JS evaluation) rather than scrolling screen-by-screen when pages have dozens of threads or thousands of log lines.
-3. **Existing tab vs. new URL**:
+3. **Existing tab, new URL, login & connection-failure handoff**:
    - If the user already has the CrashSight/Bugly page open in the sidebar browser, inspect that tab directly.
    - If the user provides a URL to open directly, navigate to it and check whether it redirects to a login page or shows an unauthenticated state.
    - **Manual login handoff**: CrashSight/Bugly login sessions expire every few days. If login is required, **pause immediately and ask the user to complete manual login in the browser pane**, then resume the same `browser` subagent via `send_message` once the user confirms.
+   - **Browser connection failure (e.g., `DevToolsActivePort` `ENOENT`)**: If the `browser` subagent fails to connect, **do not detour into unrelated third-party browser bridges**. Pause immediately and ask the user to enable/switch to the built-in browser. Once the user confirms, **invoke a new `browser` subagent** instead of reusing the old one via `send_message` (the old subagent stays bound to its previous toolset).
 4. **Default noise-reduction rules**:
    - **Current report only**: Only inspect the crash report currently displayed on the page. Do **not** browse other reports from the same device/issue unless the user explicitly asks or the current report is insufficient (same-device records are usually duplicates).
    - **Skip attachments**: Do **not** download or inspect attachments (`附件下载` / `附件信息`) unless explicitly requested — they are usually empty or duplicate on-page data.
@@ -55,6 +56,7 @@ Extract verbatim from the current report (`最近一次上报`):
    - `run_auto_analysis`: `false` (skip re-analysis; `.i64` is already analyzed)
    - `build_caches`: `false` (faster startup)
    - `init_hexrays`: `true` (enable decompilation)
+   - `idle_ttl_sec`: `1800` (prevent worker auto-exit while waiting for browser extraction or manual login)
 3. **Verify binary match**: Check that the module UUID / version in the crash report matches the `.i64` build, and note the IDA `imagebase` (typically `0x100000000` for iOS arm64 Mach-O, `0x0` for Android ELF `.so`).
 4. **Address translation** — **never do manual hex arithmetic**; always use `int_convert` or Python:
    - **Runtime addresses** (registers `pc`/`lr`, Bugly frames, and CrashSight **other threads**):
@@ -72,6 +74,7 @@ Extract verbatim from the current report (`最近一次上报`):
 ### Case 1: Intact / Symbolicated Crash Stack (Most Common)
 1. Map `pc`, `lr`, and key frames in the target module to `ida_ea`.
 2. Call `lookup_funcs`, `disasm`, and `decompile` on the crashing function and its immediate callers.
+   - **Sanity-check for symbolicated false top frames (wild jumps)**: If the top frame and its caller have an implausible call relationship (e.g., a VM loop or dispatcher jumping directly into the middle of an unrelated function), compare `fp - sp` against the top frame's vs. caller's stack frame size and check `lr`, jump-table base registers, and callee-saved registers (`x19`–`x28`). A wild jump via a corrupted jump-table/function pointer register often traces back to a **prior callee's stack buffer overflow** overwriting saved `[x28, x27]` without tripping a stack canary.
 3. **Inspect faulting instruction & registers**: Match registers (`x0`–`x28` / `r0`–`r15`) against the faulting instruction to determine the immediate failure mode:
    - Null pointer dereference (`base == 0` or small offset like `0x8`/`0x10`)
    - Dangling pointer / Use-After-Free (freed heap address, poison pattern, corrupted vtable on virtual call)
